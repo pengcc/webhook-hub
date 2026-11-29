@@ -321,20 +321,30 @@ cd /opt/webhook-hub/deploy/webhook-hub
 sudo env SOURCE_REVISION="$(git rev-parse --short HEAD)" docker compose up -d --no-build --force-recreate
 ```
 
-**Step D: check.** The first command prints nothing (neither the fallback
-warning nor the start-up error), the second prints `200` twice, the loop
-prints four `denied:` lines, and the last command prints a number:
+**Step D: check.** Wait first: right after step C the service may still be
+migrating, and its start-up check runs after it starts listening (and gives
+up after 5 seconds), so an early empty log would prove nothing. The first
+lines wait until the container is `healthy` and then a few seconds more, and
+print its status. After that, the `grep` prints nothing (neither the fallback
+warning nor the start-up error), the `curl` loop prints `200` twice, the
+`count(*)` prints a number (the role can connect and read the view), and the
+last loop prints four `denied:` lines:
 
 ```bash
 cd /opt/webhook-hub/deploy/webhook-hub
+for i in $(seq 30); do sudo docker compose ps webhook-hub | grep -q '(healthy)' && break; sleep 2; done; sleep 6; sudo docker compose ps webhook-hub
 sudo docker compose logs --no-log-prefix webhook-hub | grep -E 'READ_DATABASE_URL|read-only database role'
 for p in events stats; do curl -sS -o /dev/null -w "/$p %{http_code}\n" "https://lab-2026.duckdns.org/$p"; done
 cd ../infra
-for q in 'SELECT payload FROM events LIMIT 1' "UPDATE events_public SET status = 'done' WHERE false" 'CREATE TEMP TABLE t (x int)' 'SELECT pg_try_advisory_lock(1)'; do
-  if sudo docker compose exec -T postgres psql -U webhook_hub_read -d webhook_hub -tAc "$q" 2>&1 | grep -q 'permission denied'; then echo "denied: $q"; else echo "NOT DENIED: $q"; fi
-done
 sudo docker compose exec -T postgres psql -U webhook_hub_read -d webhook_hub -tAc 'SELECT count(*) FROM events_public'
+for q in 'SELECT payload FROM events LIMIT 1' "UPDATE events_public SET status = 'done' WHERE false" 'CREATE TEMP TABLE t (x int)' 'SELECT pg_try_advisory_lock(1)'; do
+  if sudo docker compose exec -T postgres psql -U webhook_hub_read -d webhook_hub -tAc "$q" 2>&1 | grep -qE 'permission denied (for (table|view|function)|to create temporary)'; then echo "denied: $q"; else echo "NOT DENIED: $q"; fi
+done
 ```
+
+The loop matches only the errors for the table, the view, temporary tables
+and the function. A role that cannot connect at all gives `NOT DENIED` four
+times, and the `count(*)` line shows the connection error.
 
 The `psql` checks connect over the container's local socket, which the
 Postgres image trusts without a password, so they test the grants; the
@@ -344,7 +354,10 @@ start-up check after step C tests the password.
 back): that code does not read `READ_DATABASE_*`. A later image always uses
 them, because the compose file requires the password; to put such an image
 back on the read-write role, remove the two `READ_DATABASE_*` lines from
-`compose.yaml` on the VPS for the time being. Leave the view and the role in
+`compose.yaml` on the VPS for the time being, and restore the file with
+`git checkout -- deploy/webhook-hub/compose.yaml` (from `/opt/webhook-hub`)
+before the next update: `git pull --ff-only` refuses to run over a changed
+tracked file. Leave the view and the role in
 place: the code reads the view in either mode, and migration `003` is recorded
 as applied, so a dropped view would not come back.
 
