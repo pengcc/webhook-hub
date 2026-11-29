@@ -137,8 +137,8 @@ sudo docker compose up -d
   later does not change the role's password; do that with `ALTER ROLE`.
 - Do not run `netfilter-persistent save` after Docker is installed: it would
   write Docker's own rules into `/etc/iptables/rules.v4`.
-- Not covered yet: a read-only database role for the dashboard API, and
-  backups (`pg_dump` with a restore drill).
+- Not covered yet: backups (`pg_dump` with a restore drill). The read-only
+  role for the read API is in "Read-only role" under webhook-hub.
 - Verified locally on a throwaway stack: the network split, the init script and
   the add-a-database procedure (without `sudo`), and the Caddyfile default and
   override for `ACME_CA`.
@@ -162,8 +162,8 @@ port, so the only way in is through Caddy. The image is built on the VPS from
 the clone's `Dockerfile`, so no registry is involved. The service applies the
 migrations in `migrations/` when it starts.
 
-Settings (see `webhook-hub/.env.example`): the database password and the
-Shopify webhook secret come from `.env`. `TRUST_PROXY=1` is set in the compose
+Settings (see `webhook-hub/.env.example`): the database password, the
+read-only role's password and the Shopify webhook secret come from `.env`. `TRUST_PROXY=1` is set in the compose
 file because exactly one proxy, Caddy, is in front: the rate limit then keys on
 the address Caddy saw and ignores an `X-Forwarded-For` value the client wrote.
 `CORS_ALLOWED_ORIGINS` is empty (no CORS headers) until the dashboard's origin
@@ -180,6 +180,7 @@ is known.
    umask 077
    grep '^WEBHOOK_HUB_DB_PASSWORD=' ../infra/.env > .env
    printf 'SHOPIFY_WEBHOOK_SECRET=%s\n' "$(openssl rand -hex 32)" >> .env
+   printf 'WEBHOOK_HUB_READ_DB_PASSWORD=%s\n' "$(openssl rand -hex 24)" >> .env
    ```
 
 3. Build and start. The image is tagged with the current commit and carries it
@@ -211,6 +212,160 @@ is known.
    with `172.` is Docker's bridge: the app sees Caddy's address, every visitor
    shares one rate-limit bucket, and the dashboard must not be given out until
    that is fixed.
+6. Create the read-only role: steps B, C and D of the next section (step A is
+   already done above). Until step C the log has `read-only database role
+   cannot read events_public` and the read API answers 500; webhooks and
+   `/healthz` are not affected.
+
+### Read-only role
+
+The read API (`/events`, `/events/:id`, `/stats`) connects as
+`webhook_hub_read`, a role that may only read the `events_public` view: no
+payload, no raw error text, no writes. The compose file requires its password
+(`WEBHOOK_HUB_READ_DB_PASSWORD` in `.env`), and the role is created by hand
+because the init script runs only on an empty data directory. The SQL in step
+B can be run again: it creates the role only if it is missing and re-applies
+the password, the limits and the grants.
+
+Order:
+
+- **Existing install** (running a revision before migration `003`): step A,
+  then Updating (below; migration `003` runs, and the read API answers 500 with
+  the error above in the log until step C, while webhooks and `/healthz` keep
+  working; no dashboard uses the API yet), then steps B, C and D. Do step A
+  first: the compose file refuses to run (`required variable
+  WEBHOOK_HUB_READ_DB_PASSWORD is missing a value`) until `.env` has it.
+- **Fresh install**: First start already writes the password; then steps B, C
+  and D.
+
+Step B refuses to run before migration `003` exists, and step C must come
+after step B, so that the service's start-up check tests the final setup.
+
+**Step A: the password.** Added to the application `.env` only if it is not
+there yet; nothing is printed:
+
+```bash
+cd /opt/webhook-hub/deploy/webhook-hub
+umask 077
+grep -q '^WEBHOOK_HUB_READ_DB_PASSWORD=' .env || printf 'WEBHOOK_HUB_READ_DB_PASSWORD=%s\n' "$(openssl rand -hex 24)" >> .env
+```
+
+**Step B: the role and its grants.** This runs as the Postgres superuser in
+the `webhook_hub` database (`-d webhook_hub` matters: grants on the schema, the
+view and functions apply to the database you are connected to). The password
+goes in through an environment variable, so it never appears in a command
+line, and an empty one stops the step instead of clearing the role's password.
+Copy the whole block, from `cd` to `unset`, in one go:
+
+```bash
+cd /opt/webhook-hub/deploy/infra
+PW=$(grep '^WEBHOOK_HUB_READ_DB_PASSWORD=' ../webhook-hub/.env | cut -d= -f2-)
+export PW
+if [ -z "$PW" ]; then
+echo 'WEBHOOK_HUB_READ_DB_PASSWORD is missing in ../webhook-hub/.env: do step A first' >&2
+else
+sudo --preserve-env=PW docker compose exec -T -e PW postgres psql -U postgres -d webhook_hub -v ON_ERROR_STOP=1 <<'SQL'
+\getenv password PW
+DO $$
+BEGIN
+  IF to_regclass('public.events_public') IS NULL THEN
+    RAISE EXCEPTION 'events_public does not exist yet: deploy a revision with migration 003 first';
+  END IF;
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'webhook_hub_read') THEN
+    CREATE ROLE webhook_hub_read LOGIN;
+  END IF;
+END
+$$;
+ALTER ROLE webhook_hub_read WITH LOGIN PASSWORD :'password' CONNECTION LIMIT 10;
+ALTER ROLE webhook_hub_read SET statement_timeout = '5s';
+ALTER ROLE webhook_hub_read SET idle_in_transaction_session_timeout = '30s';
+GRANT CONNECT ON DATABASE webhook_hub TO webhook_hub_read;
+GRANT USAGE ON SCHEMA public TO webhook_hub_read;
+GRANT SELECT ON public.events_public TO webhook_hub_read;
+-- Temporary tables are granted to every role by default; nothing here needs
+-- them. The owner keeps them through ownership.
+REVOKE TEMP ON DATABASE webhook_hub FROM PUBLIC;
+-- Advisory locks are open to every role by default. The service takes one to
+-- serialise migrations (src/migrate.ts) and waits for it without a timeout,
+-- so a session holding it would block every start. Only the owner may take
+-- them in this database (function rights are per database).
+DO $$
+DECLARE f regprocedure;
+BEGIN
+  FOR f IN
+    SELECT p.oid::regprocedure FROM pg_proc p
+     WHERE p.pronamespace = 'pg_catalog'::regnamespace
+       AND p.proname IN ('pg_advisory_lock', 'pg_advisory_lock_shared',
+                         'pg_try_advisory_lock', 'pg_try_advisory_lock_shared',
+                         'pg_advisory_xact_lock', 'pg_advisory_xact_lock_shared',
+                         'pg_try_advisory_xact_lock', 'pg_try_advisory_xact_lock_shared')
+  LOOP
+    EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', f);
+    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO webhook_hub', f);
+  END LOOP;
+END
+$$;
+SQL
+fi
+unset PW
+```
+
+`CONNECT` is needed because the init script revoked it from `PUBLIC`.
+
+**Step C: restart the application** with a new container, so its start-up
+check runs against the finished setup and its log starts empty. The image of
+the current commit already exists, so nothing is built:
+
+```bash
+cd /opt/webhook-hub/deploy/webhook-hub
+sudo env SOURCE_REVISION="$(git rev-parse --short HEAD)" docker compose up -d --no-build --force-recreate
+```
+
+**Step D: check.** Wait first: right after step C the service may still be
+migrating, and its start-up check runs after it starts listening (and gives
+up after 5 seconds), so an early empty log would prove nothing. The first
+lines wait until the container is `healthy` and then a few seconds more, and
+print its status. After that, the `grep` prints nothing (neither the fallback
+warning nor the start-up error), the `curl` loop prints `200` twice, the
+`count(*)` prints a number (the role can connect and read the view), and the
+last loop prints four `denied:` lines:
+
+```bash
+cd /opt/webhook-hub/deploy/webhook-hub
+for i in $(seq 30); do sudo docker compose ps webhook-hub | grep -q '(healthy)' && break; sleep 2; done; sleep 6; sudo docker compose ps webhook-hub
+sudo docker compose logs --no-log-prefix webhook-hub | grep -E 'READ_DATABASE_URL|read-only database role'
+for p in events stats; do curl -sS -o /dev/null -w "/$p %{http_code}\n" "https://lab-2026.duckdns.org/$p"; done
+cd ../infra
+sudo docker compose exec -T postgres psql -U webhook_hub_read -d webhook_hub -tAc 'SELECT count(*) FROM events_public'
+for q in 'SELECT payload FROM events LIMIT 1' "UPDATE events_public SET status = 'done' WHERE false" 'CREATE TEMP TABLE t (x int)' 'SELECT pg_try_advisory_lock(1)'; do
+  if sudo docker compose exec -T postgres psql -U webhook_hub_read -d webhook_hub -tAc "$q" 2>&1 | grep -qE 'permission denied (for (table|view|function)|to create temporary)'; then echo "denied: $q"; else echo "NOT DENIED: $q"; fi
+done
+```
+
+The loop matches only the errors for the table, the view, temporary tables
+and the function. A role that cannot connect at all gives `NOT DENIED` four
+times, and the `count(*)` line shows the connection error.
+
+The `psql` checks connect over the container's local socket, which the
+Postgres image trusts without a password, so they test the grants; the
+start-up check after step C tests the password.
+
+**To undo:** roll back to an image built before commit `6823081` (see Rolling
+back): that code does not read `READ_DATABASE_*`. A later image always uses
+them, because the compose file requires the password; to put such an image
+back on the read-write role, remove the two `READ_DATABASE_*` lines from
+`compose.yaml` on the VPS for the time being, and restore the file with
+`git checkout -- deploy/webhook-hub/compose.yaml` (from `/opt/webhook-hub`)
+before the next update: `git pull --ff-only` refuses to run over a changed
+tracked file. Leave the view and the role in
+place: the code reads the view in either mode, and migration `003` is recorded
+as applied, so a dropped view would not come back.
+
+**Not set: `idle_session_timeout`.** The server would then close idle
+connections in the read pool, and no pool in the service has an `error`
+listener, so that would crash the whole process, webhooks included, until
+Docker restarts it. The same happens today when Postgres restarts; handling it
+is a separate change.
 
 ### Test delivery
 
