@@ -35,6 +35,12 @@ services:
       DATABASE_URL: postgres://webhook_hub@postgres:5432/webhook_hub
       PGPASSWORD: ${WEBHOOK_HUB_DB_PASSWORD:?set WEBHOOK_HUB_DB_PASSWORD in .env}
       SHOPIFY_WEBHOOK_SECRET: ${SHOPIFY_WEBHOOK_SECRET:?set SHOPIFY_WEBHOOK_SECRET in .env}
+      # The read API (/events, /stats) connects as the read-only role, which
+      # can only SELECT from the events_public view. The role is created by
+      # hand (../README.md, "Read-only role"). Required here so a missing value
+      # fails loudly instead of the app silently using the read-write role.
+      READ_DATABASE_URL: postgres://webhook_hub_read@postgres:5432/webhook_hub
+      READ_DATABASE_PASSWORD: ${WEBHOOK_HUB_READ_DB_PASSWORD:?set WEBHOOK_HUB_READ_DB_PASSWORD in .env}
       # Exactly one proxy (Caddy) sits in front: trust its X-Forwarded-For, and
       # nothing the client wrote before it. Do not publish this container's port.
       TRUST_PROXY: '1'
