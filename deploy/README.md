@@ -417,16 +417,26 @@ refuses to run as root, so that `.git` stays owned by that user; it calls
 /opt/webhook-hub/deploy/webhook-hub/deploy.sh
 ```
 
+The first time, the clone does not have the script yet: pull it by hand, then
+run it. It still reports everything that changed since the running revision,
+not only what its own pull brought:
+
+```bash
+cd /opt/webhook-hub && git pull --ff-only && deploy/webhook-hub/deploy.sh
+```
+
 It stops at the first problem and changes nothing it has not checked:
 
 1. Refuses unless the clone is on `main` tracking `origin/main`, no tracked file
    is modified, and no other `deploy.sh` is running.
 2. Notes the image that runs now, then `git pull --ff-only`.
-3. Warns about what the pull brought that it does not handle itself: changes
-   under `deploy/infra` (it prints the infra commands to run, including the
-   Caddy re-create for a changed Caddyfile), new migrations, a changed
-   `compose.yaml` or `.env.example`, and keys in `.env.example` that `.env`
-   lacks.
+3. Reports what changed between the running revision and the new one (so a
+   manual pull or an earlier failed run hides nothing): new migrations, a
+   changed `compose.yaml` or `.env.example`, a changed `deploy.sh` (used from
+   the next run on), and keys in `.env.example` that `.env` lacks. A change
+   under `deploy/infra` stops it before the build, with the infra commands to
+   run (including the Caddy re-create for a changed Caddyfile); after applying
+   them, continue with `./deploy.sh --infra-applied`.
 4. Checks the compose configuration. A new required variable stops it here,
    before anything is built: the old container keeps running and the checkout
    is already at the new commit, so fix `.env` and run it again.
@@ -435,8 +445,12 @@ It stops at the first problem and changes nothing it has not checked:
    migration) fails within seconds.
 6. Requests `/healthz` through Caddy (TLS and the `edge` network, like Test
    delivery) and prints the status of `/stats` for information only.
-7. Prints the previous revision with its rollback command (only when that
-   image still exists and is a real revision tag), and the disk use.
+7. Records the revision as one that passed every check (the last 20 are kept
+   in `.git/deploy-good-revisions`) and prints the rollback command for the
+   newest other one whose image still exists, plus the disk use. A failed
+   deploy leaves its container behind, so the revision that ran before a
+   re-run can be the broken one; the record avoids suggesting it. Until the
+   record has an entry, it suggests the image that ran before the run.
 
 On failure it prints the container status, the last 30 log lines and the
 rollback command, and exits non-zero. It never rolls back by itself.
@@ -447,6 +461,12 @@ only notices at start-up (Read-only role, step C).
 
 `deploy.sh` succeeding does not prove the read API works: `/healthz` only tests
 the read-write pool. Infra (`deploy/infra`) is never touched by it.
+
+It runs docker with a clean environment (through `sudo`, or `env -i` for a user
+in the `docker` group), and pins the Compose project name, so variables such as
+`COMPOSE_PROJECT_NAME` in your shell do not change what runs. Run it as the
+user that owns the clone: for another user git reports "dubious ownership";
+do not add a `safe.directory` exception for it.
 
 The manual equivalent, if the script itself is the problem:
 
@@ -518,12 +538,18 @@ webhook-hub:<old-tag>` once you no longer need them.
   own origin, Postgres from the same init script, and a Caddy in front. Covered:
   first deploy, an update (previous revision and rollback command printed;
   infra, migration and deploy.sh changes reported), `--recreate` (new
-  container), `--rollback` (running image confirmed), refusal as root, on
-  another branch, on a detached HEAD, with a modified tracked file (rollback
-  only warns), while another run holds the lock, for a bad or missing tag; a
-  new required variable stops before the build with the old container
-  unchanged, also when re-run; a broken migration fails within a second with
-  the log and the rollback command. Not covered there: the real hostname and
+  container), `--rollback` (running image confirmed), refusal as root, as
+  another user (git's "dubious ownership" shown), on another branch, on a
+  detached HEAD, with a modified tracked file (rollback only warns), while
+  another run holds the lock, for a bad or missing tag; a new required variable
+  stops before the build with the old container unchanged, also when re-run; a
+  broken migration fails within a second with the log and the rollback
+  command. After the PR #18 review: changes are reported after a manual pull;
+  an infra change stops the run and `--infra-applied` continues; after two
+  failed runs and a recovery the rollback hint names the last good revision,
+  not the broken image; a one-off `compose run` container is ignored;
+  `COMPOSE_PROJECT_NAME` in the shell of a user with direct docker access has
+  no effect; a failing proxy check says so. Not covered there: the real hostname and
   certificate, passwordless `sudo` on the VPS, arm64 build time and memory,
   Compose 5.8 (the simulation had 2.40).
 - Not verified on the VPS: the rollback and the image cleanup commands, IPv6 clients (the
