@@ -24,6 +24,9 @@ readonly IMAGE_REPO=webhook-hub
 # Pinned with -p on every compose call and used for the label lookup, so both
 # always agree. It matches `name:` in compose.yaml.
 readonly PROJECT=${DEPLOY_PROJECT:-webhook-hub}
+# Absolute, set in main: printed commands must work from any directory.
+SCRIPT=""
+INFRA_DIR=""
 
 say() { printf 'deploy.sh: %s\n' "$*"; }
 warn() { printf 'deploy.sh: WARNING: %s\n' "$*" >&2; }
@@ -39,15 +42,25 @@ usage() {
 # docker, through sudo unless this user may already use it. Both ways start
 # docker with a clean environment (sudo resets it; env -i does the same for the
 # direct path), so a COMPOSE_PROJECT_NAME, COMPOSE_PROFILES or an exported
-# secret in the caller's shell cannot change what runs. The revision is the one
-# variable passed on.
+# secret in the caller's shell cannot change what runs. The revision is passed
+# on, and on the direct path the variables that pick the daemon and the CLI
+# configuration, so the access check below and the real calls reach the same
+# daemon.
 SOURCE_REVISION=unknown
 USE_SUDO=false
+docker_direct() {
+  local -a vars=("PATH=${PATH}" "HOME=${HOME}" "SOURCE_REVISION=${SOURCE_REVISION}")
+  local name
+  for name in DOCKER_HOST DOCKER_CONTEXT DOCKER_CONFIG; do
+    [[ -n "${!name:-}" ]] && vars+=("${name}=${!name}")
+  done
+  env -i "${vars[@]}" docker "$@"
+}
 docker_cmd() {
   if [[ "$USE_SUDO" == true ]]; then
     sudo env "SOURCE_REVISION=${SOURCE_REVISION}" docker "$@"
   else
-    env -i "PATH=${PATH}" "HOME=${HOME}" "SOURCE_REVISION=${SOURCE_REVISION}" docker "$@"
+    docker_direct "$@"
   fi
 }
 # Always this file only: an untracked compose.override.yaml must not change
@@ -112,7 +125,7 @@ print_rollback_hint() {
   fi
   say "before this run: ${prev}; newest revision that passed all checks: ${newest:-none recorded yet}"
   if [[ -n "$target" ]]; then
-    say "to roll back: ./deploy.sh --rollback ${target}"
+    say "to roll back: ${SCRIPT} --rollback ${target}"
     say "  (a rollback keeps the current compose file and .env and does not undo migrations)"
   else
     say "no other usable image to roll back to; list images with: sudo docker images ${IMAGE_REPO}"
@@ -187,18 +200,31 @@ warn_low_disk() {
 # What changed between the revision that runs now and the new HEAD, so the
 # report is the same whether this run pulled, someone pulled by hand before (as
 # the first run must, to get this script), or an earlier run pulled and then
-# failed. Falls back to HEAD before the pull when the running revision is not
-# a commit here. Returns 1 when deploy/infra changed and the caller must stop.
+# failed. When the running revision is not a commit here (none, unknown, an
+# image tagged by hand), the base is the newest revision that passed all checks
+# and is a commit here, and only without one HEAD before the pull; a plain
+# re-run then cannot skip the infra stop as long as such a revision exists.
+# Returns 1 when deploy/infra changed and the caller must stop.
+is_commit() { is_tag "$1" && git cat-file -e "${1}^{commit}" 2>/dev/null; }
 report_changes() {
-  local prev=$1 pulled_from=$2 new=$3 base files
-  if is_tag "$prev" && git cat-file -e "${prev}^{commit}" 2>/dev/null; then
+  local prev=$1 pulled_from=$2 new=$3 base="" cand files
+  if is_commit "$prev"; then
     base=$prev
   else
-    base=$pulled_from
+    while read -r cand; do
+      if is_commit "$cand"; then
+        base=$cand
+        break
+      fi
+    done < <(good_revisions | grep . | tac)
   fi
+  [[ -n "$base" ]] || base=$pulled_from
+  base=$(git rev-parse --short "$base")
   [[ "$(git rev-parse "$base")" == "$(git rev-parse "$new")" ]] && return 0
-  say "changes since ${base}:"
   files=$(git diff --name-only "$base" "$new")
+  if grep -qE '^(migrations/|deploy/infra/|deploy/webhook-hub/(compose\.yaml|\.env\.example|deploy\.sh)$)' <<<"$files"; then
+    say "changes since ${base} that need attention:"
+  fi
   if grep -q '^migrations/' <<<"$files"; then
     warn "new migrations: rolling back across this deploy is only safe if they are additive (README, Rolling back)"
   fi
@@ -210,7 +236,7 @@ report_changes() {
   fi
   if grep -q '^deploy/infra/' <<<"$files"; then
     warn "deploy/infra changed; this script does not touch infra."
-    warn "  Review it, then run: cd ../infra && sudo docker compose up -d"
+    warn "  Review it, then run: cd ${INFRA_DIR} && sudo docker compose up -d"
     if grep -qx 'deploy/infra/Caddyfile' <<<"$files"; then
       warn "  The Caddyfile changed (a single-file mount), so also: sudo docker compose up -d --force-recreate caddy"
     fi
@@ -250,7 +276,7 @@ do_deploy() {
     if [[ "$infra_applied" == true ]]; then
       warn "continuing because of --infra-applied"
     else
-      die "stopped before building: apply the infra change first (commands above), then run: ./deploy.sh --infra-applied. Nothing was changed; the checkout is now at ${SOURCE_REVISION}."
+      die "stopped before building: apply the infra change first (commands above), then run: ${SCRIPT} --infra-applied. Nothing was changed; the checkout is now at ${SOURCE_REVISION}."
     fi
   fi
   warn_missing_env_keys
@@ -302,7 +328,9 @@ do_rollback() {
 }
 
 main() {
-  local mode=deploy tag="" infra_applied=false
+  local mode=deploy tag="" infra_applied=false max_args=1
+  [[ "${1:-}" == --rollback ]] && max_args=2
+  (($# <= max_args)) || die "too many arguments: $* (one option at a time; see --help)"
   case "${1:-}" in
     "") ;;
     --infra-applied) infra_applied=true ;;
@@ -332,6 +360,9 @@ main() {
   Run deploy.sh as the user that owns the clone; do not add a safe.directory exception."
   [[ "$here" == "$(cd "$top" && pwd -P)/deploy/webhook-hub" && -f compose.yaml ]] ||
     die "deploy.sh must stay in deploy/webhook-hub of the clone"
+  SCRIPT="${here}/deploy.sh"
+  INFRA_DIR=$(cd "${here}/../infra" 2>/dev/null && pwd -P) ||
+    die "${here}/../infra is missing: the clone is incomplete"
   git_dir=$(git rev-parse --absolute-git-dir)
   GOOD_FILE="${git_dir}/deploy-good-revisions"
 
@@ -340,7 +371,7 @@ main() {
   exec 9>"${git_dir}/deploy.lock"
   flock -n 9 || die "another deploy.sh is running"
 
-  if ! docker info >/dev/null 2>&1; then
+  if ! docker_direct info >/dev/null 2>&1; then
     USE_SUDO=true
     # Ask for a password (if any) now, not halfway through.
     sudo -v || die "docker needs sudo, and sudo is not available"

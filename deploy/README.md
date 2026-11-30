@@ -463,8 +463,11 @@ only notices at start-up (Read-only role, step C).
 the read-write pool. Infra (`deploy/infra`) is never touched by it.
 
 It runs docker with a clean environment (through `sudo`, or `env -i` for a user
-in the `docker` group), and pins the Compose project name, so variables such as
-`COMPOSE_PROJECT_NAME` in your shell do not change what runs. Run it as the
+in the `docker` group, keeping only `DOCKER_HOST`, `DOCKER_CONTEXT` and
+`DOCKER_CONFIG`), and pins the Compose project name, so variables such as
+`COMPOSE_PROJECT_NAME` in your shell do not change what runs. It takes one
+option at a time and refuses extra arguments, and the commands it prints use
+absolute paths, so they can be copied from any directory. Run it as the
 user that owns the clone: for another user git reports "dubious ownership";
 do not add a `safe.directory` exception for it.
 
@@ -549,7 +552,12 @@ webhook-hub:<old-tag>` once you no longer need them.
   failed runs and a recovery the rollback hint names the last good revision,
   not the broken image; a one-off `compose run` container is ignored;
   `COMPOSE_PROJECT_NAME` in the shell of a user with direct docker access has
-  no effect; a failing proxy check says so. Not covered there: the real hostname and
+  no effect; a failing proxy check says so. After the re-review: extra
+  arguments are refused; printed commands are absolute paths (run from
+  `/tmp`); a README-only change prints no "need attention" header; with a
+  hand-tagged image running, an infra change stops the run and a plain re-run
+  stops again; a valid `DOCKER_HOST` uses the direct path and an invalid one
+  falls back to `sudo`. Not covered there: the real hostname and
   certificate, passwordless `sudo` on the VPS, arm64 build time and memory,
   Compose 5.8 (the simulation had 2.40).
 - Not verified on the VPS: the rollback and the image cleanup commands, IPv6 clients (the
