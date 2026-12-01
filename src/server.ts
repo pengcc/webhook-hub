@@ -4,6 +4,7 @@ import { buildApp } from './app.js';
 import { loadConfig } from './config.js';
 import { defaultHandlers } from './handlers.js';
 import { migrate } from './migrate.js';
+import { logPoolErrors } from './pool-errors.js';
 import {
   createReadPool,
   probeReadPool,
@@ -26,6 +27,9 @@ async function main() {
   // and falls back to the read-write pool (with a warning) otherwise.
   const readPool = createReadPool(config);
   const app = buildApp({ pool, readPool, config });
+  logPoolErrors(pool, 'main', app.log);
+  logPoolErrors(workerPool, 'worker', app.log);
+  if (readPool) logPoolErrors(readPool, 'read', app.log);
   warnIfNoReadPool(readPool, app.log);
 
   const applied = await migrate(pool, migrationsDir);
