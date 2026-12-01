@@ -373,8 +373,10 @@ main() {
 
   if ! docker_direct info >/dev/null 2>&1; then
     USE_SUDO=true
-    # Ask for a password (if any) now, not halfway through.
-    sudo -v || die "docker needs sudo, and sudo is not available"
+    # Ask for a password (if any) now, not halfway through. Not a bare
+    # `sudo -v`: with a passwordless (NOPASSWD) rule it can still ask for a
+    # password (seen on the VPS, sudo 1.9.15), while `sudo <command>` does not.
+    sudo -n true 2>/dev/null || sudo -v || die "docker needs sudo, and sudo is not available"
   fi
 
   case "$mode" in
