@@ -230,7 +230,7 @@ the password, the limits and the grants.
 Order:
 
 - **Existing install** (running a revision before migration `003`): step A,
-  then Updating (below; migration `003` runs, and the read API answers 500 with
+  then Updating (below, `deploy.sh`; migration `003` runs, and the read API answers 500 with
   the error above in the log until step C, while webhooks and `/healthz` keep
   working; no dashboard uses the API yet), then steps B, C and D. Do step A
   first: the compose file refuses to run (`required variable
@@ -313,12 +313,11 @@ unset PW
 `CONNECT` is needed because the init script revoked it from `PUBLIC`.
 
 **Step C: restart the application** with a new container, so its start-up
-check runs against the finished setup and its log starts empty. The image of
-the current commit already exists, so nothing is built:
+check runs against the finished setup and its log starts empty. `--recreate`
+does not pull or build; it uses the image of the current commit:
 
 ```bash
-cd /opt/webhook-hub/deploy/webhook-hub
-sudo env SOURCE_REVISION="$(git rev-parse --short HEAD)" docker compose up -d --no-build --force-recreate
+/opt/webhook-hub/deploy/webhook-hub/deploy.sh --recreate
 ```
 
 **Step D: check.** Wait first: right after step C the service may still be
@@ -410,23 +409,96 @@ seconds; with a shorter pause step 5 can repeat the numbers of step 0.
 
 ### Updating
 
+Run `deploy.sh` as the normal user that owns the clone, not with `sudo` (it
+refuses to run as root, so that `.git` stays owned by that user; it calls
+`sudo docker` itself):
+
+```bash
+/opt/webhook-hub/deploy/webhook-hub/deploy.sh
+```
+
+The first time, the clone does not have the script yet: pull it by hand, then
+run it. It still reports everything that changed since the running revision,
+not only what its own pull brought:
+
+```bash
+cd /opt/webhook-hub && git pull --ff-only && deploy/webhook-hub/deploy.sh
+```
+
+It stops at the first problem and changes nothing it has not checked:
+
+1. Refuses unless the clone is on `main` tracking `origin/main`, no tracked file
+   is modified, and no other `deploy.sh` is running.
+2. Notes the image that runs now, then `git pull --ff-only`.
+3. Reports what changed between the running revision and the new one (so a
+   manual pull or an earlier failed run hides nothing): new migrations, a
+   changed `compose.yaml` or `.env.example`, a changed `deploy.sh` (used from
+   the next run on), and keys in `.env.example` that `.env` lacks. A change
+   under `deploy/infra` stops it before the build, with the infra commands to
+   run (including the Caddy re-create for a changed Caddyfile); after applying
+   them, continue with `./deploy.sh --infra-applied`.
+4. Checks the compose configuration. A new required variable stops it here,
+   before anything is built: the old container keeps running and the checkout
+   is already at the new commit, so fix `.env` and run it again.
+5. Builds `webhook-hub:<short SHA>`, starts a new container and waits up to 150
+   seconds for Docker's health check; a crash loop (for example a failed
+   migration) fails within seconds.
+6. Requests `/healthz` through Caddy (TLS and the `edge` network, like Test
+   delivery) and prints the status of `/stats` for information only.
+7. Records the revision as one that passed every check (the last 20 are kept
+   in `.git/deploy-good-revisions`) and prints the rollback command for the
+   newest other one whose image still exists, plus the disk use. A failed
+   deploy leaves its container behind, so the revision that ran before a
+   re-run can be the broken one; the record avoids suggesting it. Until the
+   record has an entry, it suggests the image that ran before the run.
+
+On failure it prints the container status, the last 30 log lines and the
+rollback command, and exits non-zero. It never rolls back by itself.
+
+`./deploy.sh --recreate` starts a new container from the current commit's image
+without pulling or building, for example after a database change the service
+only notices at start-up (Read-only role, step C).
+
+`deploy.sh` succeeding does not prove the read API works: `/healthz` only tests
+the read-write pool. Infra (`deploy/infra`) is never touched by it.
+
+It runs docker with a clean environment (through `sudo`, or `env -i` for a user
+in the `docker` group, keeping only `DOCKER_HOST`, `DOCKER_CONTEXT` and
+`DOCKER_CONFIG`), and pins the Compose project name, so variables such as
+`COMPOSE_PROJECT_NAME` in your shell do not change what runs. It takes one
+option at a time and refuses extra arguments, and the commands it prints use
+absolute paths, so they can be copied from any directory. Run it as the
+user that owns the clone: for another user git reports "dubious ownership";
+do not add a `safe.directory` exception for it.
+
+The manual equivalent, if the script itself is the problem:
+
 ```bash
 cd /opt/webhook-hub && git pull --ff-only
 cd deploy/webhook-hub
-sudo env SOURCE_REVISION="$(git rev-parse --short HEAD)" docker compose up -d --build
+sudo env SOURCE_REVISION="$(git rev-parse --short HEAD)" docker compose up -d --build --force-recreate
 ```
 
 ### Rolling back
 
-Every build keeps its own tag, so the previous image is still there. List them
-with `sudo docker images webhook-hub`, then start the one you want. Keep
-`--no-build`: without it, a tag that does not exist (a typo, or an image you
-already removed) makes Compose build the current checkout and tag it with that
-name, so you would run the current code under an old revision's label. With it,
-a missing image is an error:
+Every build keeps its own tag, so the previous image is still there. `deploy.sh`
+prints the rollback command after each deploy; list the images with `sudo
+docker images webhook-hub`. A rollback checks that the tag is a revision tag
+and that the image exists, never builds or pulls, waits for health, checks
+`/healthz` through Caddy, and confirms the running image. It does not touch
+the git checkout, so the next `deploy.sh` deploys `main` again:
 
 ```bash
-sudo env SOURCE_REVISION=<previous-tag> docker compose up -d --no-build
+/opt/webhook-hub/deploy/webhook-hub/deploy.sh --rollback <previous-tag>
+```
+
+The manual equivalent. Keep `--no-build`: without it, a tag that does not exist
+(a typo, or an image you already removed) makes Compose build the current
+checkout and tag it with that name, so you would run the current code under an
+old revision's label. With it, a missing image is an error:
+
+```bash
+sudo env SOURCE_REVISION=<previous-tag> docker compose up -d --no-build --pull never --force-recreate
 ```
 
 A rollback swaps only the image. The service applies `migrations/` when it
@@ -463,7 +535,32 @@ webhook-hub:<old-tag>` once you no longer need them.
   the worker finished the event in under 100 ms. Step 3 failed once with `fatal:
   not a git repository`, most likely because it ran outside the repository (not
   confirmed); it now starts with the `cd`.
-- Not verified: the rollback and the image cleanup commands, IPv6 clients (the
+- `deploy.sh`, verified in a local simulation, not on the VPS: run as a
+  normal user without Docker access (so through `sudo`) in an Ubuntu 24.04
+  container (git 2.43, util-linux `flock`) against a throwaway clone with its
+  own origin, Postgres from the same init script, and a Caddy in front. Covered:
+  first deploy, an update (previous revision and rollback command printed;
+  infra, migration and deploy.sh changes reported), `--recreate` (new
+  container), `--rollback` (running image confirmed), refusal as root, as
+  another user (git's "dubious ownership" shown), on another branch, on a
+  detached HEAD, with a modified tracked file (rollback only warns), while
+  another run holds the lock, for a bad or missing tag; a new required variable
+  stops before the build with the old container unchanged, also when re-run; a
+  broken migration fails within a second with the log and the rollback
+  command. After the PR #18 review: changes are reported after a manual pull;
+  an infra change stops the run and `--infra-applied` continues; after two
+  failed runs and a recovery the rollback hint names the last good revision,
+  not the broken image; a one-off `compose run` container is ignored;
+  `COMPOSE_PROJECT_NAME` in the shell of a user with direct docker access has
+  no effect; a failing proxy check says so. After the re-review: extra
+  arguments are refused; printed commands are absolute paths (run from
+  `/tmp`); a README-only change prints no "need attention" header; with a
+  hand-tagged image running, an infra change stops the run and a plain re-run
+  stops again; a valid `DOCKER_HOST` uses the direct path and an invalid one
+  falls back to `sudo`. Not covered there: the real hostname and
+  certificate, passwordless `sudo` on the VPS, arm64 build time and memory,
+  Compose 5.8 (the simulation had 2.40).
+- Not verified on the VPS: the rollback and the image cleanup commands, IPv6 clients (the
   hostname has only an A record, and how Docker passes an IPv6 source address
   is untested), whether both containers come back after a reboot, memory use
   under load against the 256 MB limit, and the real Shopify signature header
