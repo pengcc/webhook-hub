@@ -416,6 +416,13 @@ refuses to run as root, so that `.git` stays owned by that user; it calls
 /opt/webhook-hub/deploy/webhook-hub/deploy.sh
 ```
 
+From your own machine, `pnpm deploy:prod` runs the same command over ssh
+(`scripts/deploy-prod.sh`). Set `DEPLOY_HOST` to the VPS host or a
+`~/.ssh/config` alias in your shell; the repository holds no host. Arguments go
+to `deploy.sh` (`pnpm deploy:prod --recreate`, `pnpm deploy:prod --rollback
+<tag>`). It deploys what `origin/main` has, because `deploy.sh` pulls on the
+VPS; the VPS clone is `/opt/webhook-hub` unless `DEPLOY_DIR` says otherwise.
+
 The first time, the clone does not have the script yet: pull it by hand, then
 run it. It still reports everything that changed since the running revision,
 not only what its own pull brought:
