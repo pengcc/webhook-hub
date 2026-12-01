@@ -360,11 +360,10 @@ tracked file. Leave the view and the role in
 place: the code reads the view in either mode, and migration `003` is recorded
 as applied, so a dropped view would not come back.
 
-**Not set: `idle_session_timeout`.** The server would then close idle
-connections in the read pool, and no pool in the service has an `error`
-listener, so that would crash the whole process, webhooks included, until
-Docker restarts it. The same happens today when Postgres restarts; handling it
-is a separate change.
+**Not set: `idle_session_timeout`.** The pools now log a broken idle
+connection instead of crashing (`src/pool-errors.ts`), so a Postgres restart no
+longer takes the process down. The timeout is still left unset: it would only
+add log noise and nothing here needs it.
 
 ### Test delivery
 
