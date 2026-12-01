@@ -422,6 +422,11 @@ From your own machine, `pnpm deploy:prod` runs the same command over ssh
 to `deploy.sh` (`pnpm deploy:prod --recreate`, `pnpm deploy:prod --rollback
 <tag>`). It deploys what `origin/main` has, because `deploy.sh` pulls on the
 VPS; the VPS clone is `/opt/webhook-hub` unless `DEPLOY_DIR` says otherwise.
+If the ssh connection drops while it runs (a sleeping laptop, a network
+change), the remote process may stop halfway: do not assume the run finished.
+Run it again (or `--recreate`); the lock is released when the process dies, the
+steps can be repeated, and the final `healthy` and `/healthz` lines are what
+counts.
 
 The first time, the clone does not have the script yet: pull it by hand, then
 run it. It still reports everything that changed since the running revision,
