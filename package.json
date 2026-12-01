@@ -13,6 +13,7 @@
     "safety:guard": "node .repo-tools/scripts/safety-guard.mjs",
     "dev": "tsx watch src/server.ts",
     "simulate": "tsx scripts/simulate.ts",
+    "deploy:prod": "bash scripts/deploy-prod.sh",
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/server.js",
     "typecheck": "tsc -p tsconfig.json",
