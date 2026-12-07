@@ -406,6 +406,33 @@ stored). Then the first item of `/events` has this run's id as `event_id`, topic
 step 0. The pause is 6 seconds because `/stats` is served from memory for 5
 seconds; with a shorter pause step 5 can repeat the numbers of step 0.
 
+### Seeding demo data
+
+To fill the read API with synthetic events (for example before a dashboard
+goes live), run the simulator once from a throwaway Node container. The VPS has
+only Docker, and the simulator is TypeScript that needs `tsx`, so the
+container fetches it from npm (the version is pinned to the one
+`package.json` asks for as a minimum) and the clone is mounted read-only. The container joins the
+`edge` network and talks to the application directly at `http://webhook-hub:3000`.
+It downloads the `node:24-slim` image the first time (a few hundred MB).
+
+The secret reaches the container through the environment by name only: it is
+not on a command line, and the rest of `.env` stays out of the container.
+
+```bash
+cd /opt/webhook-hub
+export SHOPIFY_WEBHOOK_SECRET=$(grep '^SHOPIFY_WEBHOOK_SECRET=' deploy/webhook-hub/.env | cut -d= -f2-)
+sudo --preserve-env=SHOPIFY_WEBHOOK_SECRET docker run --rm --network edge -e SHOPIFY_WEBHOOK_SECRET -v /opt/webhook-hub:/app:ro -w /app node:24-slim sh -c 'npx --yes tsx@4.23.15 scripts/simulate.ts --url http://webhook-hub:3000 --count 5'
+unset SHOPIFY_WEBHOOK_SECRET
+```
+
+It prints one `ok` line per delivery and `N/N as expected` at the end. With
+`--count 5`, 20 events are stored (the valid, duplicate, invalid-payload and
+unknown-topic scenarios; bad signatures are rejected and not stored). The
+invalid-payload ones end as `dead`, so the data has a failure state too. The
+events stay in the database and the public API shows them (without payloads);
+each run adds more, with new ids.
+
 ### Updating
 
 Run `deploy.sh` as the normal user that owns the clone, not with `sudo` (it
