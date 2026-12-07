@@ -108,8 +108,9 @@
 - 只读角色和 `deploy.sh` 在 VPS 上线（2026-12-01，已核实）：`ubuntu` 用户的 `sudo docker` 免密，但裸 `sudo -v` 要密码——sudoers 的 `verifypw` 默认为 `all`，要求用户的**所有**条目都是 NOPASSWD，而该用户同时匹配默认的 `%sudo` 规则（要密码；原因是根据 `sudo -n true`、`sudo -n docker ps` 成功而 `sudo -n -v` 失败推断的，`/etc/sudoers.d` 读不了，没直接看到规则）。`deploy.sh` 因此改为先试 `sudo -n true`，失败才回退 `sudo -v`（PR #19）。上线顺序按 README：第一次 `deploy.sh`（构建 `5b34b3f`，约 15 秒，容器 healthy，`/healthz` ok，迁移 003 随启动执行，`/stats` 此时 500 符合预期）→ 第 B 步 SQL 在 VPS 上一次成功（无 ERROR，`sudo --preserve-env` 和 `\getenv` 都可用）→ 第 C 步 `deploy.sh --recreate`（`/stats` 200）→ 第 D 步：启动日志里没有回退警告或读角色报错，`/events`、`/stats` 为 200，`count(*)` 返回 1，四条越权查询（读 `events.payload`、更新视图、建临时表、`pg_try_advisory_lock`）全部 denied。第 A 步的密码在这之前已经写在 `.env` 里。第一次运行时没有已记录的好版本，所以脚本提示“没有其他可回滚的镜像”，属预期。仍未验证：`--rollback`、失败路径、真实的 `deploy.sh` 更新（有新提交时）在 VPS 上的行为、读池密码认证之外的重启后表现（只测了容器重建一次）。
 - 连接池 `error` 监听器（分支 `fix/pool-error-listeners`，2026-12-01）：pg 的池在空闲连接断开（Postgres 重启、后端被终止、网络中断）时会发出 `error` 事件，没有监听器时 EventEmitter 会直接抛出，整个进程崩溃（webhook 也停），要等 Docker 重启。新增 `src/pool-errors.ts` 的 `logPoolErrors`，在 `server.ts` 里给主池、worker 池和读池各挂一个，只记 error 日志（带池名），池自己丢弃坏连接、下次查询时重连。使用中的连接出错会走调用方的查询，不经过这里。测试用 `pg_terminate_backend` 杀掉空闲连接：有监听器时记一条日志且池仍可用；另一条测试说明没有监听器时会抛出未捕获异常；去掉 `pool.on('error')` 的变异会被发现。未验证：`server.ts` 里三处挂载没有自动化测试（和之前一样没有覆盖 `server.ts` 的接线）；没有在 VPS 上真的重启 Postgres 验证。仍然不设 `idle_session_timeout`（现在不会崩了，但也没有需要它的理由）。
 - 本机一条命令部署（分支 `feat/deploy-prod-script`，2026-12-01）：`pnpm deploy:prod` 运行 `scripts/deploy-prod.sh`，经 ssh 在 VPS 上执行 `deploy.sh`（参数原样转发，用 `printf %q` 转义）。主机来自环境变量 `DEPLOY_HOST`（主机名或 `~/.ssh/config` 别名），仓库里不放任何地址；`DEPLOY_DIR` 默认 `/opt/webhook-hub`。校验：主机不能以 `-` 开头（否则会被 ssh 当成选项）、不含空格或特殊字符，目录必须是绝对路径。部署的是 VPS 上 `git pull` 拿到的 `origin/main`，不是本地工作区。没有选 GitHub Actions 自动部署：要把能进生产机的 SSH 密钥放进 CI。仍然没有换成方案 2（本机构建再传镜像），触发条件不变。已验证：用假 `ssh` 检查参数传递、拒绝非法主机和目录、带 `;` 的参数被转义。2026-12-01 在 VPS 上验证：从 Mac 用 `pnpm deploy:prod`（`DEPLOY_HOST` 是 `~/.ssh/config` 里的别名）部署 `77546b4`，没有终端的 ssh 会话里 `sudo -n true` 路径可用、没有密码提示；这是 `deploy.sh` 第一次在有新提交时的真实更新：拉到新提交、构建、重建容器、`Healthy`、`/healthz` ok、`/stats` 200，打印了运行前版本 `a7106ad`、通过检查的最新版本和指向 `a7106ad` 的回滚命令（并提醒回滚不撤销迁移）。未验证：`--rollback` 本身、失败路径、ssh 断线后的重跑。
+- 不做数据库备份（2026-12-07）：库里只有模拟发送器生成的合成数据和自己的测试投递，边界规定演示数据只能是合成的或来自 Shopify 开发商店这类沙盒，不接入真实客户数据，所以丢了不用恢复，重新运行 `pnpm simulate` 即可；表结构由迁移重建，代码和配置在 git 里，镜像可以重新构建；密钥在 VPS 的 `.env` 里，不在库中，备份数据库也备份不了它们。真正的风险是整机丢失后的重建（靠 `deploy/README.md` 的 First start，没有整体演练过）和 `.env` 丢失（数据库密码可以重新生成，Shopify 的 webhook 密钥要在开发商店里重新取；建议自己在密码管理器里留一份，不放进仓库）。重新评估的条件：库里出现无法重新生成的数据，比如接入真实店铺的订单事件或需要长期保留的历史。
 5. portfolio 加看板和降级快照。
-6. 运维：`pg_dump` 每日备份到 Object Storage，做一次恢复演练；日志轮转，镜像定期 prune；容器内存限制（Postgres 约 512 MB，Node 约 256 MB，Caddy 约 64 MB）。
+6. 运维：（不做数据库备份，见“不做数据库备份”一条）日志轮转，镜像定期 prune；容器内存限制（Postgres 约 512 MB，Node 约 256 MB，Caddy 约 64 MB）。
 7. 可选：接 Shopify 开发商店，在 README 放截图或录屏。
 
 ## 对外动作（每次先征求同意）
@@ -118,5 +119,5 @@
 
 ## 待办
 
-- ~~1 到 2 天后再看一次 OCI Cost Analysis~~：2026-11-15 已确认 €0。部署后（尤其开始用 Object Storage 备份后）再看一次。
+- ~~1 到 2 天后再看一次 OCI Cost Analysis~~：2026-11-15 已确认 €0。部署后再看一次（不再计划用 Object Storage 做备份）。
 - 容量与风险：这台机器约放 5 到 10 个小服务；系统盘小，只有一个公网 IP，单机无冗余。README 里直接写明。
